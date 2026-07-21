@@ -1,23 +1,24 @@
-const express   = require('express');
-const cors      = require('cors');
-const http      = require('http');
+const express = require('express');
+const cors = require('cors');
+const http = require('http');
+const path = require('path');
 const WebSocket = require('ws');
-const jwt       = require('jsonwebtoken');
+const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const { initDb, getDb } = require('./db/database');
-const { JWT_SECRET }    = require('./middleware/auth');
+const { JWT_SECRET } = require('./middleware/auth');
 
-const app    = express();
+const app = express();
 const server = http.createServer(app);
 
 // ─── WebSocket ────────────────────────────────────────────────────────────────
-const wss     = new WebSocket.Server({ server, path: '/ws' });
+const wss = new WebSocket.Server({ server, path: '/ws' });
 const clients = new Map(); // userId -> Set<ws>
 
 wss.on('connection', (ws, req) => {
-  const url   = new URL(req.url, 'http://localhost');
+  const url = new URL(req.url, 'http://localhost');
   const token = url.searchParams.get('token');
-  let userId  = null;
+  let userId = null;
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
@@ -33,7 +34,7 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (data) => {
     try {
       const msg = JSON.parse(data);
-      const db  = getDb();
+      const db = getDb();
 
       if (msg.type === 'chat') {
         const match = db.prepare(
@@ -49,7 +50,7 @@ wss.on('connection', (ws, req) => {
         ).get(id);
 
         const recipientId = match.user1_id === userId ? match.user2_id : match.user1_id;
-        const payload     = JSON.stringify({ type: 'chat', message: saved, matchId: msg.matchId });
+        const payload = JSON.stringify({ type: 'chat', message: saved, matchId: msg.matchId });
 
         clients.get(userId)?.forEach(c => c.readyState === WebSocket.OPEN && c.send(payload));
         clients.get(recipientId)?.forEach(c => c.readyState === WebSocket.OPEN && c.send(payload));
@@ -80,26 +81,33 @@ app.use(cors({ origin: '*', credentials: true }));
 app.use(express.json());
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
-app.use('/api/auth',     require('./routes/auth'));
-app.use('/api/skills',   require('./routes/skills'));
-app.use('/api/matches',  require('./routes/matches'));
+app.use('/api/auth', require('./routes/auth'));
+app.use('/api/skills', require('./routes/skills'));
+app.use('/api/matches', require('./routes/matches'));
 app.use('/api/sessions', require('./routes/sessions'));
-app.use('/api',          require('./routes/messages'));
+app.use('/api', require('./routes/messages'));
 
 // ─── Stats (public) ───────────────────────────────────────────────────────────
 app.get('/api/stats', (_req, res) => {
   try {
     const db = getDb();
     res.json({
-      users:    db.prepare('SELECT COUNT(*) as count FROM users').get().count,
+      users: db.prepare('SELECT COUNT(*) as count FROM users').get().count,
       sessions: db.prepare('SELECT COUNT(*) as count FROM sessions WHERE status = "completed"').get().count,
-      skills:   db.prepare('SELECT COUNT(*) as count FROM skills').get().count,
-      matches:  db.prepare('SELECT COUNT(*) as count FROM matches WHERE status = "accepted"').get().count,
+      skills: db.prepare('SELECT COUNT(*) as count FROM skills').get().count,
+      matches: db.prepare('SELECT COUNT(*) as count FROM matches WHERE status = "accepted"').get().count,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
+
+// ─── Serve React Frontend in Production ──────────────────────────────────────
+if (process.env.NODE_ENV === 'production') {
+  const buildPath = path.join(__dirname, '..', 'frontend', 'build');
+  app.use(express.static(buildPath));
+  app.get('*', (_req, res) => res.sendFile(path.join(buildPath, 'index.html')));
+}
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 5000;
