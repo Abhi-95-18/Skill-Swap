@@ -1,7 +1,7 @@
 const express = require('express');
+const path = require('path');
 const cors = require('cors');
 const http = require('http');
-const path = require('path');
 const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
@@ -102,11 +102,12 @@ app.get('/api/stats', (_req, res) => {
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
 
-// ─── Serve React Frontend in Production ──────────────────────────────────────
+// ─── Serve Frontend in Production ─────────────────────────────────────────────
 if (process.env.NODE_ENV === 'production') {
-  const buildPath = path.join(__dirname, '..', 'frontend', 'build');
-  app.use(express.static(buildPath));
-  app.get('*', (_req, res) => res.sendFile(path.join(buildPath, 'index.html')));
+  app.use(express.static(path.join(__dirname, '../frontend/build')));
+  app.get('*', (req, res) => {
+    res.sendFile(path.join(__dirname, '../frontend/build', 'index.html'));
+  });
 }
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
