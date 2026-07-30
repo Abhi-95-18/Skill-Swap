@@ -3,6 +3,7 @@ import axios from 'axios';
 
 const AuthContext = createContext(null);
 
+console.log("API URL:", process.env.REACT_APP_API_URL);
 const API = axios.create({
   baseURL: `${process.env.REACT_APP_API_URL}/api`
 });
