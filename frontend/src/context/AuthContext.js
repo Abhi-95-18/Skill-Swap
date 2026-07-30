@@ -3,11 +3,15 @@ import axios from 'axios';
 
 const AuthContext = createContext(null);
 
-const API = axios.create({ baseURL: '/api' });
+const API = axios.create({
+  baseURL: `${process.env.REACT_APP_API_URL}/api`
+});
 
 API.interceptors.request.use(config => {
   const token = localStorage.getItem('ss_token');
-  if (token) config.headers.Authorization = `Bearer ${token}`;
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
   return config;
 });
 
