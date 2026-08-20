@@ -5,114 +5,129 @@ const { authMiddleware } = require('../middleware/auth');
 
 const router = express.Router();
 
-// Schedule session (deduct escrow token from learner)
-router.post('/', authMiddleware, (req, res) => {
-  const { matchId, scheduledAt, durationMinutes, skillName, notes, mentorId } = req.body;
-  const db = getDb();
-
-  const match = db.prepare('SELECT * FROM matches WHERE id = ? AND status = "accepted"').get(matchId);
-  if (!match) return res.status(404).json({ error: 'Active match not found' });
-
-  const learner = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
-  if (learner.tokens < 1) return res.status(400).json({ error: 'Insufficient tokens' });
-
-  // Deduct escrow token
-  db.prepare('UPDATE users SET tokens = tokens - 1 WHERE id = ?').run(req.user.id);
-
-  const id = uuidv4();
-  db.prepare('INSERT INTO sessions (id, match_id, learner_id, mentor_id, skill_name, scheduled_at, duration_minutes, notes, escrow_token) VALUES (?,?,?,?,?,?,?,?,1)')
-    .run(id, matchId, req.user.id, mentorId, skillName, scheduledAt, durationMinutes || 60, notes || '');
-
-  // Notify mentor
-  const learnerUser = db.prepare('SELECT name FROM users WHERE id = ?').get(req.user.id);
-  db.prepare('INSERT INTO notifications (id, user_id, type, title, message, link) VALUES (?,?,?,?,?,?)')
-    .run(uuidv4(), mentorId, 'session_scheduled', 'Session Scheduled',
-      `${learnerUser.name} scheduled a "${skillName}" session with you`, `/sessions`);
-
-  res.json(db.prepare('SELECT * FROM sessions WHERE id = ?').get(id));
-});
-
-// Get my sessions
-router.get('/', authMiddleware, (req, res) => {
-  const db = getDb();
-  const sessions = db.prepare(`
-    SELECT s.*,
-      ul.name as learner_name, ul.avatar_color as learner_color,
-      um.name as mentor_name, um.avatar_color as mentor_color
-    FROM sessions s
-    JOIN users ul ON s.learner_id = ul.id
-    JOIN users um ON s.mentor_id = um.id
-    WHERE s.learner_id = ? OR s.mentor_id = ?
-    ORDER BY s.scheduled_at ASC
-  `).all(req.user.id, req.user.id);
-  res.json(sessions);
-});
-
-// Complete session (release escrow to mentor)
-router.put('/:id/complete', authMiddleware, (req, res) => {
-  const db = getDb();
-  const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(req.params.id);
-  if (!session) return res.status(404).json({ error: 'Session not found' });
-  if (session.learner_id !== req.user.id && session.mentor_id !== req.user.id)
-    return res.status(403).json({ error: 'Not authorized' });
-
-  db.prepare('UPDATE sessions SET status = "completed" WHERE id = ?').run(req.params.id);
-
-  // Release escrow: give token to mentor
-  if (session.escrow_token > 0) {
-    db.prepare('UPDATE users SET tokens = tokens + 1 WHERE id = ?').run(session.mentor_id);
-    db.prepare('UPDATE sessions SET escrow_token = 0 WHERE id = ?').run(req.params.id);
+// Get user's sessions
+router.get('/', authMiddleware, async (req, res) => {
+  try {
+    const db = getDb();
+    const sessions = await db.all(`
+      SELECT s.*,
+        u_learner.name as learner_name, u_learner.avatar_color as learner_color,
+        u_mentor.name as mentor_name, u_mentor.avatar_color as mentor_color
+      FROM sessions s
+      JOIN users u_learner ON s.learner_id = u_learner.id
+      JOIN users u_mentor ON s.mentor_id = u_mentor.id
+      WHERE s.learner_id = $1 OR s.mentor_id = $1
+      ORDER BY s.scheduled_at DESC
+    `, [req.user.id]);
+    res.json(sessions);
+  } catch (err) {
+    console.error('Get sessions error:', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
-
-  // Notify both parties to review
-  const mentorName = db.prepare('SELECT name FROM users WHERE id = ?').get(session.mentor_id);
-  const learnerName = db.prepare('SELECT name FROM users WHERE id = ?').get(session.learner_id);
-
-  db.prepare('INSERT INTO notifications (id, user_id, type, title, message, link) VALUES (?,?,?,?,?,?)')
-    .run(uuidv4(), session.learner_id, 'review_prompt', 'Leave a Review',
-      `How was your session with ${mentorName.name}? Share your feedback!`, `/sessions`);
-  db.prepare('INSERT INTO notifications (id, user_id, type, title, message, link) VALUES (?,?,?,?,?,?)')
-    .run(uuidv4(), session.mentor_id, 'session_completed', 'Session Completed',
-      `Session with ${learnerName.name} marked complete. Token transferred!`, `/sessions`);
-
-  res.json({ success: true });
 });
 
-// Cancel session (return escrow to learner)
-router.put('/:id/cancel', authMiddleware, (req, res) => {
-  const db = getDb();
-  const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(req.params.id);
-  if (!session) return res.status(404).json({ error: 'Session not found' });
+// Schedule new session
+router.post('/', authMiddleware, async (req, res) => {
+  try {
+    const { matchId, mentorId, skillName, scheduledAt, durationMinutes, notes } = req.body;
+    if (!matchId || !mentorId || !skillName || !scheduledAt) {
+      return res.status(400).json({ error: 'Missing required session parameters' });
+    }
 
-  db.prepare('UPDATE sessions SET status = "cancelled" WHERE id = ?').run(req.params.id);
-  if (session.escrow_token > 0) {
-    db.prepare('UPDATE users SET tokens = tokens + 1 WHERE id = ?').run(session.learner_id);
-    db.prepare('UPDATE sessions SET escrow_token = 0 WHERE id = ?').run(req.params.id);
+    const db = getDb();
+    const learnerId = req.user.id;
+    const id = uuidv4();
+
+    await db.run(`
+      INSERT INTO sessions (id, match_id, learner_id, mentor_id, skill_name, scheduled_at, duration_minutes, status, notes)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled', $8)
+    `, [id, matchId, learnerId, mentorId, skillName, scheduledAt, durationMinutes || 60, notes || '']);
+
+    // Notify mentor
+    const learner = await db.get('SELECT name FROM users WHERE id = $1', [learnerId]);
+    await db.run(`
+      INSERT INTO notifications (id, user_id, type, title, message, link)
+      VALUES ($1, $2, 'session_scheduled', 'New Session Scheduled', $3, '/sessions')
+    `, [uuidv4(), mentorId, `${learner ? learner.name : 'Someone'} scheduled a session with you for ${skillName}`]);
+
+    const created = await db.get('SELECT * FROM sessions WHERE id = $1', [id]);
+    res.json(created);
+  } catch (err) {
+    console.error('Create session error:', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
-  res.json({ success: true });
 });
 
-// Submit review
-router.post('/:id/review', authMiddleware, (req, res) => {
-  const { rating, comment } = req.body;
-  const db = getDb();
-  const session = db.prepare('SELECT * FROM sessions WHERE id = ? AND status = "completed"').get(req.params.id);
-  if (!session) return res.status(404).json({ error: 'Completed session not found' });
+// Complete session
+router.put('/:id/complete', authMiddleware, async (req, res) => {
+  try {
+    const db = getDb();
+    const session = await db.get('SELECT * FROM sessions WHERE id = $1 AND (learner_id = $2 OR mentor_id = $2)', [req.params.id, req.user.id]);
+    if (!session) return res.status(404).json({ error: 'Session not found or unauthorized' });
 
-  const revieweeId = req.user.id === session.learner_id ? session.mentor_id : session.learner_id;
+    await db.run("UPDATE sessions SET status = 'completed' WHERE id = $1", [req.params.id]);
 
-  const existing = db.prepare('SELECT id FROM reviews WHERE session_id = ? AND reviewer_id = ?').get(req.params.id, req.user.id);
-  if (existing) return res.status(409).json({ error: 'Already reviewed' });
+    // Transfer token from learner to mentor if tokens system is used
+    await db.run('UPDATE users SET tokens = GREATEST(tokens - 1, 0) WHERE id = $1', [session.learner_id]);
+    await db.run('UPDATE users SET tokens = tokens + 1 WHERE id = $1', [session.mentor_id]);
 
-  const id = uuidv4();
-  db.prepare('INSERT INTO reviews (id, session_id, reviewer_id, reviewee_id, rating, comment) VALUES (?,?,?,?,?,?)')
-    .run(id, req.params.id, req.user.id, revieweeId, rating, comment || '');
+    const updated = await db.get('SELECT * FROM sessions WHERE id = $1', [req.params.id]);
+    res.json(updated);
+  } catch (err) {
+    console.error('Complete session error:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
 
-  // Update user rating
-  const stats = db.prepare('SELECT AVG(rating) as avg, COUNT(*) as cnt FROM reviews WHERE reviewee_id = ?').get(revieweeId);
-  db.prepare('UPDATE users SET rating = ?, rating_count = ? WHERE id = ?').run(stats.avg, stats.cnt, revieweeId);
+// Cancel session
+router.put('/:id/cancel', authMiddleware, async (req, res) => {
+  try {
+    const db = getDb();
+    const session = await db.get('SELECT * FROM sessions WHERE id = $1 AND (learner_id = $2 OR mentor_id = $2)', [req.params.id, req.user.id]);
+    if (!session) return res.status(404).json({ error: 'Session not found or unauthorized' });
 
-  res.json({ success: true });
+    await db.run("UPDATE sessions SET status = 'cancelled' WHERE id = $1", [req.params.id]);
+    const updated = await db.get('SELECT * FROM sessions WHERE id = $1', [req.params.id]);
+    res.json(updated);
+  } catch (err) {
+    console.error('Cancel session error:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Add review for session
+router.post('/:id/review', authMiddleware, async (req, res) => {
+  try {
+    const { rating, comment } = req.body;
+    const db = getDb();
+    const session = await db.get('SELECT * FROM sessions WHERE id = $1 AND (learner_id = $2 OR mentor_id = $2)', [req.params.id, req.user.id]);
+    if (!session) return res.status(404).json({ error: 'Session not found or unauthorized' });
+
+    const revieweeId = session.learner_id === req.user.id ? session.mentor_id : session.learner_id;
+    const reviewId = uuidv4();
+
+    await db.run(`
+      INSERT INTO reviews (id, session_id, reviewer_id, reviewee_id, rating, comment)
+      VALUES ($1, $2, $3, $4, $5, $6)
+    `, [reviewId, req.params.id, req.user.id, revieweeId, rating, comment || '']);
+
+    // Recalculate average rating for reviewee
+    const avgData = await db.get(`
+      SELECT AVG(rating) as avg_rating, COUNT(*) as count_rating
+      FROM reviews WHERE reviewee_id = $1
+    `, [revieweeId]);
+
+    if (avgData && avgData.count_rating > 0) {
+      await db.run(`
+        UPDATE users SET rating = $1, rating_count = $2 WHERE id = $3
+      `, [parseFloat(avgData.avg_rating).toFixed(1), parseInt(avgData.count_rating, 10), revieweeId]);
+    }
+
+    res.json({ success: true, reviewId });
+  } catch (err) {
+    console.error('Review session error:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
 });
 
 module.exports = router;

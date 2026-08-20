@@ -10,7 +10,7 @@ function authMiddleware(req, res, next) {
     const token = auth.split(' ')[1];
     req.user = jwt.verify(token, JWT_SECRET);
     next();
-  } catch {
+  } catch (err) {
     res.status(401).json({ error: 'Invalid token' });
   }
 }

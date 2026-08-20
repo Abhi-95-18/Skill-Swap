@@ -1,3 +1,5 @@
+require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
@@ -31,23 +33,27 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  ws.on('message', (data) => {
+  ws.on('message', async (data) => {
     try {
       const msg = JSON.parse(data);
       const db = getDb();
 
       if (msg.type === 'chat') {
-        const match = db.prepare(
-          'SELECT * FROM matches WHERE id = ? AND (user1_id = ? OR user2_id = ?) AND status = "accepted"'
-        ).get(msg.matchId, userId, userId);
+        const match = await db.get(
+          "SELECT * FROM matches WHERE id = $1 AND (user1_id = $2 OR user2_id = $2) AND status = 'accepted'",
+          [msg.matchId, userId]
+        );
         if (!match) return;
 
         const id = uuidv4();
-        db.prepare('INSERT INTO messages (id, match_id, sender_id, content) VALUES (?,?,?,?)')
-          .run(id, msg.matchId, userId, msg.content);
-        const saved = db.prepare(
-          'SELECT m.*, u.name as sender_name, u.avatar_color as sender_color FROM messages m JOIN users u ON m.sender_id = u.id WHERE m.id = ?'
-        ).get(id);
+        await db.run(
+          'INSERT INTO messages (id, match_id, sender_id, content) VALUES ($1,$2,$3,$4)',
+          [id, msg.matchId, userId, msg.content]
+        );
+        const saved = await db.get(
+          'SELECT m.*, u.name as sender_name, u.avatar_color as sender_color FROM messages m JOIN users u ON m.sender_id = u.id WHERE m.id = $1',
+          [id]
+        );
 
         const recipientId = match.user1_id === userId ? match.user2_id : match.user1_id;
         const payload = JSON.stringify({ type: 'chat', message: saved, matchId: msg.matchId });
@@ -56,7 +62,7 @@ wss.on('connection', (ws, req) => {
         clients.get(recipientId)?.forEach(c => c.readyState === WebSocket.OPEN && c.send(payload));
 
       } else if (msg.type === 'typing') {
-        const match = getDb().prepare('SELECT * FROM matches WHERE id = ?').get(msg.matchId);
+        const match = await getDb().get('SELECT * FROM matches WHERE id = $1', [msg.matchId]);
         if (!match) return;
         const recipientId = match.user1_id === userId ? match.user2_id : match.user1_id;
         clients.get(recipientId)?.forEach(c => c.readyState === WebSocket.OPEN &&
@@ -77,8 +83,18 @@ wss.on('connection', (ws, req) => {
 });
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
+const allowedOrigins = [
+  process.env.CLIENT_URL,
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+].filter(Boolean);
+
 app.use(cors({
-  origin: process.env.CLIENT_URL || "http://localhost:3000",
+  origin: (origin, cb) => {
+    // Allow requests with no origin (e.g. curl, Postman) or from allowed origins
+    if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+    cb(new Error(`CORS blocked: ${origin}`));
+  },
   credentials: true
 }));
 app.use(express.json());
@@ -91,16 +107,25 @@ app.use('/api/sessions', require('./routes/sessions'));
 app.use('/api', require('./routes/messages'));
 
 // ─── Stats (public) ───────────────────────────────────────────────────────────
-app.get('/api/stats', (_req, res) => {
+app.get('/api/stats', async (_req, res) => {
   try {
     const db = getDb();
+    const [users, sessions, skills, matches] = await Promise.all([
+      db.get('SELECT COUNT(*) as count FROM users'),
+      db.get("SELECT COUNT(*) as count FROM sessions WHERE status = 'completed'"),
+      db.get('SELECT COUNT(*) as count FROM skills'),
+      db.get("SELECT COUNT(*) as count FROM matches WHERE status = 'accepted'"),
+    ]);
     res.json({
-      users: db.prepare('SELECT COUNT(*) as count FROM users').get().count,
-      sessions: db.prepare('SELECT COUNT(*) as count FROM sessions WHERE status = "completed"').get().count,
-      skills: db.prepare('SELECT COUNT(*) as count FROM skills').get().count,
-      matches: db.prepare('SELECT COUNT(*) as count FROM matches WHERE status = "accepted"').get().count,
+      users: Number(users.count),
+      sessions: Number(sessions.count),
+      skills: Number(skills.count),
+      matches: Number(matches.count),
     });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    console.error('Stats error:', e);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
