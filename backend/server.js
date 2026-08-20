@@ -82,6 +82,8 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+const fs = require('fs');
+
 // ─── Middleware ───────────────────────────────────────────────────────────────
 const allowedOrigins = [
   process.env.CLIENT_URL,
@@ -91,8 +93,10 @@ const allowedOrigins = [
 
 app.use(cors({
   origin: (origin, cb) => {
-    // Allow requests with no origin (e.g. curl, Postman) or from allowed origins
-    if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+    // Allow requests with no origin (e.g. curl, Postman), allowedOrigins, or any Vercel domain
+    if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.vercel.app')) {
+      return cb(null, true);
+    }
     cb(new Error(`CORS blocked: ${origin}`));
   },
   credentials: true
@@ -130,11 +134,19 @@ app.get('/api/stats', async (_req, res) => {
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
 
-// ─── Serve React Frontend in Production ──────────────────────────────────────
-if (process.env.NODE_ENV === 'production') {
-  const buildPath = path.join(__dirname, '..', 'frontend', 'build');
+// ─── Serve React Frontend in Production (if built alongside backend) ──────────
+const buildPath = path.join(__dirname, '..', 'frontend', 'build');
+if (fs.existsSync(path.join(buildPath, 'index.html'))) {
   app.use(express.static(buildPath));
   app.get('*', (_req, res) => res.sendFile(path.join(buildPath, 'index.html')));
+} else {
+  app.get('/', (_req, res) => {
+    res.json({
+      message: 'SkillSwap API is running! 🚀',
+      health: '/health',
+      stats: '/api/stats'
+    });
+  });
 }
 
 // ─── Boot ─────────────────────────────────────────────────────────────────────
